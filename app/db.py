@@ -64,11 +64,15 @@ class Database:
         day: str,
         slips: Sequence[tuple[str, str, int, int]],
         make_commitment: Callable[[int], tuple[str, str, int]],
+        on_commit: Optional[Callable[[int], None]] = None,
     ) -> dict:
         """整批发布新版。slips: (ticket_no, weighed_at_iso, minute, net_kg)。
 
         make_commitment(version) 在事务内、版号确定后调用,返回
         (tree_root_hex, digest, net_total),使校验摘要绑定真实版号。
+        on_commit(version) 仅在事务提交成功后、仍持有写锁时调用,
+        使进程内缓存严格按实际提交顺序更新;提交失败则整体回滚,
+        回调不会执行,已有版本与缓存均不受影响。
         任何一步失败都整体回滚,已有版本照常供数。
         """
         with self._lock:
@@ -100,6 +104,9 @@ class Database:
             except Exception:
                 self._conn.rollback()
                 raise
+            # 提交成功后仍在写锁内更新缓存:并发发布时按实际提交顺序串行
+            if on_commit is not None:
+                on_commit(version)
         return {
             "weighhouse": weighhouse,
             "day": day,

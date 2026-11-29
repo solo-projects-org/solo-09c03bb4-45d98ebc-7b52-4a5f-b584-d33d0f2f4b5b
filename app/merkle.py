@@ -124,6 +124,63 @@ def tree_root(levels: Sequence[Sequence[bytes]]) -> bytes:
     return levels[-1][0]
 
 
+def update_levels(
+    old_prefix: Sequence[tuple[int, int]],
+    new_prefix: Sequence[tuple[int, int]],
+    old_levels: Sequence[Sequence[bytes]],
+) -> tuple[list[list[bytes]], dict]:
+    """增量建树:只重算累计值变化的分钟边界叶子及其受影响上层节点。
+
+    入参为上一版的 1441 个前缀边界值与完整 Merkle 各层。逐边界比较
+    (累计车次、累计净重)二元组:
+    * 仅对发生变化的边界 k 重算叶子哈希;
+    * 自这些叶子向上,只重算受影响的父节点(同父的多个子变化只算一次),
+      直到树根;未变化的子树原样复用。
+
+    净重增减或车次挪动即使在日末相互抵消,中途累计值不同的边界仍会被
+    逐对比较识别出来并重算;若两版分时汇总完全相同,则不重算任何哈希,
+    新旧树根一致(新版回执仍因版号不同而摘要不同)。
+
+    返回 (新树各层, 统计)。统计含 full_rebuild / rebuilt_leaves /
+    rebuilt_nodes,仅供自测与运维观测,不进入任何对外响应。
+    本函数不修改入参。
+    """
+    if len(old_prefix) != BOUNDARY_POINTS or len(new_prefix) != BOUNDARY_POINTS:
+        raise ValueError(f"need {BOUNDARY_POINTS} boundary points")
+    if len(old_levels) != TREE_DEPTH + 1:
+        raise ValueError(f"need {TREE_DEPTH + 1} tree levels")
+
+    changed = [k for k in range(BOUNDARY_POINTS)
+               if old_prefix[k] != new_prefix[k]]
+
+    # 整体复制各层(含未变化子树与填充叶),旧树保持不可变,
+    # 新版建树期间仍可安全用于出证。
+    levels: list[list[bytes]] = [list(layer) for layer in old_levels]
+    stats = {"full_rebuild": False,
+             "rebuilt_leaves": 0, "rebuilt_nodes": 0}
+    if not changed:
+        return levels, stats
+
+    for k in changed:
+        trips, net = new_prefix[k]
+        levels[0][k] = leaf_hash(k, trips, net)
+        stats["rebuilt_leaves"] += 1
+
+    indices = set(changed)
+    depth = 0
+    # 逐层上溯:在 depth 层重算受影响节点的父节点,直到根层
+    # (levels[TREE_DEPTH],即单节点层)已在上一轮重算完毕为止。
+    while depth < TREE_DEPTH:
+        parents = {i >> 1 for i in indices}
+        for p in parents:
+            levels[depth + 1][p] = node_hash(
+                levels[depth][2 * p], levels[depth][2 * p + 1])
+            stats["rebuilt_nodes"] += 1
+        indices = parents
+        depth += 1
+    return levels, stats
+
+
 def authentication_path(levels: Sequence[Sequence[bytes]], k: int) -> list[str]:
     """叶子 k 的 Merkle 认证路径(自叶向根,共 TREE_DEPTH 个兄弟哈希)。"""
     if not 0 <= k < TREE_LEAVES:

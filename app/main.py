@@ -17,6 +17,7 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query
 
+from .cache import CachedTree, TreeCache
 from .db import Database
 from .merkle import (
     MINUTES_PER_DAY,
@@ -25,6 +26,7 @@ from .merkle import (
     prefix_aggregates,
     receipt_digest,
     tree_root,
+    update_levels,
     verify_window_proof,
 )
 from .schemas import BatchSubmission, VerifyRequest
@@ -35,13 +37,16 @@ DEFAULT_DB_PATH = os.environ.get("WF_DB_PATH", "weighbridge.db")
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
     db = Database(db_path or DEFAULT_DB_PATH)
+    # 每进程单条缓存:仅保存最近一次提交成功的(磅房, UTC 日)凭证树
+    tree_cache = TreeCache()
     app = FastAPI(
         title="磅单日档核验服务",
-        version="1.0.0",
+        version="1.1.0",
         description="按 UTC 日整批发布磅单,凭版号出证时窗合计,"
-                    "稽核员凭留存回执离线复核。",
+                    "稽核员凭留存回执离线复核。连续更正按增量建树。",
     )
     app.state.db = db
+    app.state.tree_cache = tree_cache
 
     # ------------------------------------------------------------------
     # 健康检查
@@ -82,13 +87,25 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             normalized.append((slip.ticket_no, dt_utc.isoformat(),
                                minute, slip.net_kg))
 
-        # 分钟桶 -> 前缀聚合 -> Merkle 树(建树在事务外,入库在事务内)
+        # 分钟桶 -> 前缀聚合。建树在事务外完成,入库在事务内。
+        # 连续更正同一 (磅房, UTC 日) 时,若进程缓存里有上一版已提交的树,
+        # 只重算累计车次/净重变化的分钟边界叶子与受影响上层节点;
+        # 未命中则按原法整棵重建。增量建树在旧树副本上进行,旧树在此期间
+        # 仍可安全出证。
         buckets = [[0, 0] for _ in range(MINUTES_PER_DAY)]
         for _, _, minute, net_kg in normalized:
             buckets[minute][0] += 1
             buckets[minute][1] += net_kg
-        prefix = prefix_aggregates(buckets)
-        levels = build_levels(prefix)
+        bucket_tuples = [(c, s) for c, s in buckets]
+        prefix = prefix_aggregates(bucket_tuples)
+
+        cached = tree_cache.get(weighhouse, day)
+        if cached is not None:
+            # 命中:只重算累计值变化的边界叶子与受影响上层节点
+            levels, _ = update_levels(cached.prefix, prefix, cached.levels)
+        else:
+            # 未命中(首发布/进程重启/被其他磅房日替换):按原法整棵重建
+            levels = build_levels(prefix)
         root = tree_root(levels)
         net_total = prefix[MINUTES_PER_DAY][1]
 
@@ -96,7 +113,15 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             # 校验摘要绑定 (磅房, 日期, 版号) 与全天分时数据树根
             return root.hex(), receipt_digest(weighhouse, day, version, root), net_total
 
-        return db.publish(weighhouse, day, normalized, make_commitment)
+        def on_commit(version: int) -> None:
+            # 仅在入库提交成功后(写锁内、按实际提交顺序)替换缓存;
+            # 入库失败时本回调不执行,缓存保持上一版已提交的树。
+            tree_cache.put(
+                weighhouse, day,
+                CachedTree(version, bucket_tuples, prefix, levels))
+
+        return db.publish(weighhouse, day, normalized, make_commitment,
+                          on_commit=on_commit)
 
     # ------------------------------------------------------------------
     # 回执查询
@@ -146,8 +171,16 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 + ("" if version is None else f" v{version}"))
         version_id = row.pop("_id")
 
-        prefix = prefix_aggregates(db.minute_buckets(version_id))
-        levels = build_levels(prefix)
+        # 出证直接复用所查版的进程缓存(缓存只含最近一次提交成功的版);
+        # 未命中(旧版、进程重启、缓存被其他磅房/日替换)则按原法:
+        # 由入库的分钟桶重算前缀与整棵树,且不回填缓存。
+        cached = tree_cache.get(weighhouse, day)
+        if cached is not None and cached.version == row["version"]:
+            prefix = cached.prefix
+            levels = cached.levels
+        else:
+            prefix = prefix_aggregates(db.minute_buckets(version_id))
+            levels = build_levels(prefix)
         proof = build_window_proof(prefix, levels, start_minute, end_minute)
         trip_count = prefix[end_minute][0] - prefix[start_minute][0]
         net_kg = prefix[end_minute][1] - prefix[start_minute][1]
